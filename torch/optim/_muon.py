@@ -28,7 +28,9 @@ DEFAULT_B = -4.7750
 DEFAULT_C = 2.0315
 DEFAULT_NS_STEPS = 5
 
-
+# Notes:
+# Run NS on 2D Tensor
+# ns_coefficients - tells muon how to combine powers of the gram matrix
 def _zeropower_via_newtonschulz(
     grad: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int, eps: float
 ) -> Tensor:
@@ -53,14 +55,23 @@ def _zeropower_via_newtonschulz(
     if len(ns_coefficients) != 3:
         raise ValueError("Coefficients must be a tuple of exactly 3 values")
     a, b, c = ns_coefficients
+    # Notes:
+    # uses bfloat16. Reduces memory. Can speed up matmuls on some hardware.
+    # ortho_grad - working tensor
     ortho_grad = grad.bfloat16()
+
+    # Notes:
+    # if more rows than columns, transpose. For algorithmic stability
     if grad.size(0) > grad.size(1):
         ortho_grad = ortho_grad.T
     # Ensure spectral norm is at most 1
     ortho_grad.div_(ortho_grad.norm().clamp(min=eps))
     # Perform the NS iterations
     for _ in range(ns_steps):
+        # TO CHECK: can be fused
+        # Compute gram matrix
         gram_matrix = ortho_grad @ ortho_grad.T
+        # Update gram matrix
         gram_update = torch.addmm(
             gram_matrix, gram_matrix, gram_matrix, beta=b, alpha=c
         )
@@ -302,13 +313,22 @@ def _single_tensor_muon(
     lr = _to_scalar(lr)
     if has_complex:
         raise ValueError("Complex parameters are not supported")
-
+    
+    # TO CHECK: processes here can be batched together
+    # 1. momentum update
+    # 2. nesterov update
+    # 3. NS
+    # 4. LR adjustment
+    # 5. weight decay
+    # 6. Param updates
     for i, param in enumerate(params):
         grad = grads[i]
         if grad.ndim != 2:
             raise ValueError("Param gradient must be a 2D matrix")
 
         buf = muon_momentum_bufs[i]
+        # TO CHECK: can be fused
+        # Options: torch.lerp, manual calculation
         buf.lerp_(grad, 1 - momentum)
         update = grad.lerp(buf, momentum) if nesterov else buf
 
@@ -316,6 +336,7 @@ def _single_tensor_muon(
 
         adjusted_lr = _adjust_lr(lr, adjust_lr_fn, param.shape)
 
+        # TO CHECK: can be fused
         param.mul_(1 - lr * weight_decay)
         param.add_(update, alpha=-adjusted_lr)
 
@@ -341,6 +362,7 @@ def muon(
 
     See :class:`~torch.optim.Muon` for details.
     """
+    # Notes: This is what we target to implement
     if foreach is not None and foreach:
         raise RuntimeError("Foreach is not supported for Muon yet")
 
