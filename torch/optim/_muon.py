@@ -70,6 +70,49 @@ def _zeropower_via_newtonschulz(
         ortho_grad = ortho_grad.T
     return ortho_grad
 
+def _zeropower_via_newtonschulz_optimized(
+    grad: Tensor, ns_coefficients: tuple[float, float, float], ns_steps: int, eps: float
+) -> Tensor:
+    if ns_steps >= 100:
+        raise ValueError(
+            "Number of steps must be less than 100 for computational efficiency"
+        )
+    if grad.ndim not in (2, 3):
+        raise ValueError("Input tensor gradient must be a 2D matrix or a batch of 2D matrices")
+    if len(ns_coefficients) != 3:
+        raise ValueError("Coefficients must be a tuple of exactly 3 values")
+
+    a, b, c = ns_coefficients
+    ortho = grad
+    # ortho = grad.to(torch.float32)
+
+    # Normalize to 3D for batched ops
+    squeeze = False
+    if ortho.ndim == 2:
+        ortho = ortho.unsqueeze(0)
+        squeeze = True
+
+    transposed = ortho.size(-2) > ortho.size(-1)
+    if transposed:
+        ortho = ortho.transpose(-2, -1)
+
+    # norms = ortho.flatten(-2).norm(dim=-1, keepdim=True).clamp(min=eps).unsqueeze(-1)  # [B,1,1]
+    # norms = torch.linalg.vector_norm(ortho, dim=(-2, -1), keepdims=True).clamp(min=eps)
+    # ortho.div_(norms)
+    norms = ortho.flatten(-2).norm(dim=-1, keepdim=True).clamp(min=eps)
+    ortho = ortho / norms.unsqueeze(-1)
+    ortho = ortho.to(torch.bfloat16)
+    for _ in range(ns_steps):
+        gram = ortho @ ortho.transpose(-2, -1)  # [B,m,m]
+        gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)  # b*gram + c*gram@gram
+        ortho = torch.baddbmm(ortho, gram_update, ortho, beta=a, alpha=1.0)
+
+    if transposed:
+        ortho = ortho.transpose(-2, -1)
+
+    if squeeze:
+        ortho = ortho.squeeze(0)
+    return ortho
 
 def _adjust_lr(
     lr: float, adjust_lr_fn: Optional[str], param_shape: torch.Size
@@ -319,6 +362,66 @@ def _single_tensor_muon(
         param.mul_(1 - lr * weight_decay)
         param.add_(update, alpha=-adjusted_lr)
 
+def _single_tensor_muon_optimized(
+    params: list[Tensor],
+    grads: list[Tensor],
+    muon_momentum_bufs: list[Tensor],
+    *,
+    lr: float,
+    weight_decay: float,
+    momentum: float,
+    nesterov: bool,
+    ns_coefficients: tuple[float, float, float],
+    ns_steps: int,
+    eps: float,
+    adjust_lr_fn: Optional[str],
+    has_complex: bool,
+) -> None:
+    lr = _to_scalar(lr)
+    if has_complex:
+        raise ValueError("Complex parameters are not supported")
+    # dtype = torch.float32
+
+    # Group indices by 2D shape
+    shape_to_indices: dict[torch.Size, list[int]] = {}
+    for i, param in enumerate(params):
+        grad = grads[i]
+        if grad.ndim != 2:
+            raise ValueError("Param gradient must be a 2D matrix")
+        shape_to_indices.setdefault(param.shape[:2], []).append(i)
+
+    decay_factor = 1.0 - lr * weight_decay
+
+    for shape, idxs in shape_to_indices.items():
+        grad_stack = torch.stack([grads[i] for i in idxs], dim=0)
+        buf_stack = torch.stack([muon_momentum_bufs[i] for i in idxs], dim=0)
+        param_batch = torch.stack([params[i] for i in idxs], dim=0)
+        
+        # Momentum update (B_t)
+        buf_stack.lerp_(grad_stack, 1 - momentum)  # in-place buf update
+
+        # # Lendl's version
+        # if nesterov:
+        #     grad_stack.lerp_(buf_stack, momentum)  # in-place; grad_stack is now update_stack
+        #     update_stack = grad_stack
+        # else:
+        #     update_stack = buf_stack
+
+
+        if nesterov:
+            update_stack = grad_stack.lerp(buf_stack, momentum)
+        else:
+            update_stack = buf_stack
+
+        # Orthonormalize in batch
+        update_stack = _zeropower_via_newtonschulz_optimized(update_stack, ns_coefficients, ns_steps, eps)
+
+        adjusted_lr = _adjust_lr(lr, adjust_lr_fn, shape)
+        param_batch.mul_(decay_factor).add_(update_stack, alpha=-adjusted_lr)
+
+        for j, idx in enumerate(idxs):
+            params[idx].copy_(param_batch[j])
+            muon_momentum_bufs[idx].copy_(buf_stack[j])
 
 @_disable_dynamo_if_unsupported(single_tensor_fn=_single_tensor_muon)
 def muon(
@@ -341,10 +444,14 @@ def muon(
 
     See :class:`~torch.optim.Muon` for details.
     """
-    if foreach is not None and foreach:
-        raise RuntimeError("Foreach is not supported for Muon yet")
-
     func = _single_tensor_muon
+    # func = _single_tensor_muon_optimized
+    # func = _single_tensor_muon_padded
+    # func = _single_tensor_muon_batched
+    # func = _single_tensor_muon_triton
+    # func = _single_tensor_batched_no_triton
+    # func = _single_tensor_muon_triton_adaptive
+    # func = _single_tensor_muon_triton_gemm
 
     func(
         params,
